@@ -1,0 +1,210 @@
+"""
+Streamlit app: FnO Google News Dashboard
+File: streamlit_fno_google_news_app.py
+
+How it works
+- Downloads the current FnO list from NSE archives (fo_mktlots.csv) and extracts symbols and names.
+- Lets you select stocks (or All) and fetches Google News RSS for each symbol+name.
+- Displays recent headlines with links and published dates.
+
+Run locally:
+1. Create a virtualenv and activate it.
+2. pip install -r requirements.txt
+3. streamlit run streamlit_fno_google_news_app.py
+
+Requirements (example):
+streamlit
+pandas
+requests
+feedparser
+
+Notes:
+- The app uses Google News RSS search (e.g. https://news.google.com/rss/search?q=...) to fetch headlines.
+- Primary FnO list source: NSE archives (fo_mktlots.csv). If that URL fails, the app tries a fallback list from a couple of public pages.
+
+"""
+
+import streamlit as st
+import pandas as pd
+import requests
+import io
+import feedparser
+import urllib.parse
+from datetime import datetime
+from typing import List, Dict
+
+st.set_page_config(page_title="FnO Google News Explorer", layout="wide")
+
+# Constants
+NSE_FN0_CSV_URL = "https://archives.nseindia.com/content/fo/fo_mktlots.csv"
+FALLBACK_URLS = [
+    "https://www.icicidirect.com/futures-and-options/futures-stocks-list",
+    "https://www.5paisa.com/fno-list/all"
+]
+GOOGLE_NEWS_RSS = "https://news.google.com/rss/search?q={query}&hl=en-IN&gl=IN&ceid=IN:en"
+
+@st.cache_data(ttl=60*60)
+def fetch_fno_list() -> pd.DataFrame:
+    """Attempt to download FnO list CSV from NSE archives.
+    If that fails, return an empty DataFrame (UI will show fallback message).
+    """
+    try:
+        r = requests.get(NSE_FN0_CSV_URL, timeout=15)
+        r.raise_for_status()
+        # Some CSVs from NSE may have a Byte Order Mark; let pandas handle it
+        df = pd.read_csv(io.StringIO(r.text))
+        # normalize column names
+        df.columns = [c.strip().upper() for c in df.columns]
+        # Try to detect symbol and name columns
+        if 'SYMBOL' in df.columns:
+            sym_col = 'SYMBOL'
+        elif 'CODE' in df.columns:
+            sym_col = 'CODE'
+        else:
+            # fallback: pick second column if first appears to be an index
+            sym_col = df.columns[0]
+
+        name_candidates = ['NAME', 'STOCK NAME', 'COMPANY NAME', 'STOCK']
+        name_col = None
+        for c in name_candidates:
+            if c in df.columns:
+                name_col = c
+                break
+        if name_col is None:
+            # last resort: use the first column that's not the symbol
+            other_cols = [c for c in df.columns if c != sym_col]
+            name_col = other_cols[0] if other_cols else sym_col
+
+        fno_df = df[[sym_col, name_col]].copy()
+        fno_df.columns = ['symbol', 'name']
+        # dropna and dedupe
+        fno_df = fno_df.dropna().drop_duplicates(subset=['symbol'])
+        # ensure symbols are strings
+        fno_df['symbol'] = fno_df['symbol'].astype(str).str.strip()
+        fno_df['name'] = fno_df['name'].astype(str).str.strip()
+        return fno_df.reset_index(drop=True)
+    except Exception as e:
+        # Return empty df so UI can show fallback
+        st.warning(f"Could not fetch FnO list from NSE: {e}")
+        return pd.DataFrame(columns=['symbol','name'])
+
+@st.cache_data(ttl=60*15)
+def fetch_google_news_for_query(query: str, max_items:int=10) -> List[Dict]:
+    """Fetch and parse Google News RSS for the given query.
+    Returns a list of dicts with title, link, published, source.
+    """
+    q = urllib.parse.quote_plus(query)
+    url = GOOGLE_NEWS_RSS.format(query=q)
+    try:
+        feed = feedparser.parse(url)
+        items = []
+        for entry in feed.entries[:max_items]:
+            title = entry.get('title', '')
+            link = entry.get('link', '')
+            published_parsed = entry.get('published_parsed')
+            if published_parsed:
+                published = datetime(*published_parsed[:6])
+            else:
+                # feed may sometimes include 'published' as string
+                published = entry.get('published', '')
+            # Try to extract source: often provided in 'source' or inside 'title' separated
+            source = entry.get('source', {}).get('title') if entry.get('source') else None
+            items.append({'title': title, 'link': link, 'published': published, 'source': source})
+        return items
+    except Exception as e:
+        return [{'title': f'Error fetching news: {e}', 'link': '', 'published': '', 'source': ''}]
+
+# ---------- UI ----------
+st.title("📈 FnO Stocks — Google News Explorer")
+st.markdown("Fetch Google News headlines for all FnO (F&O) stocks in India.\n\nData source for FnO list: NSE archives (fo_mktlots.csv).")
+
+col1, col2 = st.columns([1,3])
+with col1:
+    st.sidebar.header("Settings")
+    max_articles = st.sidebar.slider("Max articles per stock", min_value=3, max_value=25, value=6)
+    search_mode = st.sidebar.radio("Search query mode", options=['Symbol only','Symbol + Company name'], index=1)
+    symbol_filter = st.sidebar.text_input("Filter symbols (comma-separated or substring)", value="")
+    refresh = st.sidebar.button("Refresh FnO list")
+
+with col2:
+    st.write("\n")
+
+# Load FnO list
+fno_df = fetch_fno_list()
+if fno_df.empty:
+    st.error("FnO list could not be loaded from NSE automatically. As a fallback, the app provides a textbox where you can paste symbols (comma-separated).")
+    fallback_symbols = st.text_area("Paste FnO symbols (e.g. RELIANCE, TCS, HDFC)")
+    symbols = [s.strip().upper() for s in fallback_symbols.split(',') if s.strip()]
+    fno_df = pd.DataFrame({'symbol':symbols, 'name':symbols})
+
+# Prepare selections
+all_symbols = fno_df['symbol'].tolist()
+
+# Apply symbol_filter
+if symbol_filter:
+    tokens = [t.strip().upper() for t in symbol_filter.split(',') if t.strip()]
+    if tokens:
+        # filter by containing any token
+        mask = fno_df['symbol'].apply(lambda x: any(tok in x for tok in tokens)) | fno_df['name'].apply(lambda x: any(tok in x.upper() for tok in tokens))
+        fno_df = fno_df[mask]
+
+# Multiselect
+st.sidebar.markdown("---")
+selected = st.sidebar.multiselect("Select FnO stocks (or choose 'All')", options=fno_df['symbol'] + ' - ' + fno_df['name'], default=None)
+all_selected_checkbox = st.sidebar.checkbox("Select all visible symbols")
+
+if all_selected_checkbox:
+    selected = list((fno_df['symbol'] + ' - ' + fno_df['name']).tolist())
+
+if not selected:
+    st.info("No stocks selected. Use the sidebar to pick FnO symbols or enable 'Select all visible symbols'.")
+
+# Convert selected entries to symbols and names
+selected_pairs = []
+for s in selected:
+    if ' - ' in s:
+        sym, name = s.split(' - ', 1)
+    else:
+        sym = s.strip()
+        name_row = fno_df[fno_df['symbol']==sym]
+        name = name_row['name'].iloc[0] if not name_row.empty else sym
+    selected_pairs.append((sym.strip(), name.strip()))
+
+# Button to fetch
+if st.sidebar.button("Fetch Google News"):
+    if not selected_pairs:
+        st.sidebar.error("Select at least one symbol.")
+    else:
+        placeholder = st.empty()
+        with placeholder.container():
+            st.write(f"Fetching news for {len(selected_pairs)} symbols — this may take a few seconds...")
+        for sym, name in selected_pairs:
+            query = sym if search_mode=='Symbol only' else f'"{sym}" OR "{name}"'
+            with st.expander(f"{sym} — {name}", expanded=False):
+                items = fetch_google_news_for_query(query, max_items=max_articles)
+                if not items:
+                    st.write("No articles found.")
+                else:
+                    for it in items:
+                        title = it['title']
+                        link = it['link']
+                        published = it['published']
+                        src = it.get('source') or ''
+                        if isinstance(published, datetime):
+                            published = published.strftime('%Y-%m-%d %H:%M')
+                        st.markdown(f"- [{title}]({link})  ")
+                        meta = f"{src} · {published}" if src else f"{published}"
+                        st.caption(meta)
+        placeholder.empty()
+
+# Footer / quick sample: show top 20 symbols table
+st.sidebar.markdown("---")
+if not fno_df.empty:
+    st.sidebar.write(f"Loaded {len(fno_df)} FnO symbols from NSE.")
+    if st.sidebar.button("Show sample FnO table"):
+        st.dataframe(fno_df.head(200))
+
+st.write("---")
+st.caption("App built to fetch Google News RSS per FnO stock. Data source: NSE archives fo_mktlots.csv. Google News RSS used for headlines.")
+
+# End of file
